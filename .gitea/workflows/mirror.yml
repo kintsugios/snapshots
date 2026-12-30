@@ -1,0 +1,34 @@
+name: Mirror
+
+# Copies the finished branches to https://github.com/kintsugios, where this
+# repository is public. Other branches stay here.
+
+on:
+  push:
+    branches: [main, look, cutefish]
+  workflow_dispatch:
+
+concurrency:
+  group: mirror-${{ github.ref }}
+
+jobs:
+  mirror:
+    if: contains(fromJSON('["main", "look", "cutefish"]'), github.ref_name)
+    runs-on: iso-builder
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Push to GitHub
+        env:
+          MIRROR_KEY: ${{ secrets.MIRROR_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          dir=$(mktemp -d)
+          trap 'rm -rf "${dir}"' EXIT
+          printf '%s\n' "${MIRROR_KEY}" >"${dir}/key"
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >"${dir}/hosts"
+          export GIT_SSH_COMMAND="ssh -i ${dir}/key -o IdentitiesOnly=yes -o UserKnownHostsFile=${dir}/hosts"
+          git push "git@github.com:kintsugios/${GITHUB_REPOSITORY#*/}.git" "HEAD:refs/heads/${GITHUB_REF_NAME}"
