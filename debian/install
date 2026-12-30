@@ -1,0 +1,3 @@
+data/kintsugios-snapshot-boot usr/libexec/
+data/backup-hooks.d/50-kintsugios-boot etc/timeshift/backup-hooks.d/
+data/restore-hooks.d/40-kintsugios-boot etc/timeshift/restore-hooks.d/

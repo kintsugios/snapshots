@@ -1,0 +1,59 @@
+#!/bin/bash
+# Keep the kernels in step with Timeshift's Btrfs snapshots.
+#
+# An encrypted system has /boot on a partition of its own, which the snapshots
+# of the system don't include. After going back to a snapshot, the kernels in
+# /boot could lack their modules. So each snapshot gets a copy of /boot, and
+# restoring the snapshot puts it back.
+#
+# Timeshift runs this from /etc/timeshift/{backup,restore}-hooks.d, with the
+# path of the snapshot in TS_SNAPSHOT_PATH.
+set -euo pipefail
+
+COPY=var/lib/kintsugios/boot
+SNAPSHOT="${TS_SNAPSHOT_PATH:-}/@"
+# The boot loader's own files belong to its installation, not to the snapshot
+RSYNC=(rsync -a --delete --one-file-system --exclude=/efi --exclude=/lost+found
+  --exclude=/grub/x86_64-efi --exclude=/grub/i386-pc --exclude=/grub/grubenv)
+
+# rsync-mode snapshots have no @ and include /boot themselves
+[ -n "${TS_SNAPSHOT_PATH:-}" ] && [ -d "${SNAPSHOT}/etc" ] || exit 0
+
+save_boot() {
+  mkdir -p "/${COPY}"
+  "${RSYNC[@]}" /boot/ "/${COPY}/"
+}
+
+case "${1:-}" in
+  backup)
+    mountpoint -q /boot || exit 0
+    save_boot
+    # Shares the data with the copy in the system, so it takes no space
+    rm -rf "${SNAPSHOT:?}/${COPY}"
+    mkdir -p "${SNAPSHOT}/${COPY%/*}"
+    cp -a --reflink=auto "/${COPY}" "${SNAPSHOT}/${COPY}"
+    ;;
+  restore)
+    if ! ls "${SNAPSHOT}/${COPY}"/vmlinuz-* >/dev/null 2>&1; then
+      echo "The snapshot has no copy of /boot"
+      exit 0
+    fi
+    # From the snapshot's fstab, as Timeshift may run from the live session
+    source=$(findmnt --fstab --tab-file "${SNAPSHOT}/etc/fstab" -no SOURCE /boot || true)
+    [ -n "${source}" ] || exit 0
+    # The replaced system becomes a snapshot too: it keeps its own kernels
+    if mountpoint -q /boot && [ "$(findmnt -no SOURCE /boot)" = "$(findfs "${source}")" ]; then
+      save_boot
+    fi
+    boot=$(mktemp -d)
+    trap 'umount "${boot}" 2>/dev/null || true; rmdir "${boot}"' EXIT
+    mount "${source}" "${boot}"
+    "${RSYNC[@]}" "${SNAPSHOT}/${COPY}/" "${boot}/"
+    sync -f "${boot}"
+    echo "Restored the kernels of the snapshot to /boot"
+    ;;
+  *)
+    echo >&2 "usage: $0 backup|restore"
+    exit 2
+    ;;
+esac

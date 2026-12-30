@@ -1,0 +1,18 @@
+Source: kintsugios-snapshots
+Section: admin
+Priority: optional
+Maintainer: Christian Manivong <13945902+chrismanivong@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+
+Package: kintsugios-snapshots
+Architecture: all
+Depends: ${misc:Depends}, coreutils, rsync, timeshift, util-linux
+Description: kernels that match Timeshift's Btrfs snapshots
+ An encrypted system has /boot on a partition of its own, which the Btrfs
+ snapshots of the system do not include. This package puts a copy of /boot into
+ every snapshot Timeshift takes, and restores it together with the snapshot, so
+ the kernels always match their modules.
+ .
+ Without a separate /boot, or with rsync snapshots, it does nothing.
