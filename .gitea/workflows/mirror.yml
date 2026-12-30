@@ -1,7 +1,8 @@
 name: Mirror
 
 # Copies the finished branches to https://github.com/kintsugios, where this
-# repository is public. Other branches stay here.
+# repository is public. Other branches stay here. The copy has a rewritten
+# history, see mirror.sh in the repository apt: its commits have other names.
 
 on:
   push:
@@ -19,16 +20,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          path: source
           fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: kintsugiOS/apt
+          path: apt
       - name: Push to GitHub
+        run: apt/mirror.sh source "${GITHUB_REF_NAME}" "${GITHUB_REPOSITORY#*/}"
         env:
           MIRROR_KEY: ${{ secrets.MIRROR_KEY }}
-        run: |
-          set -euo pipefail
-          umask 077
-          dir=$(mktemp -d)
-          trap 'rm -rf "${dir}"' EXIT
-          printf '%s\n' "${MIRROR_KEY}" >"${dir}/key"
-          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >"${dir}/hosts"
-          export GIT_SSH_COMMAND="ssh -i ${dir}/key -o IdentitiesOnly=yes -o UserKnownHostsFile=${dir}/hosts"
-          git push "git@github.com:kintsugios/${GITHUB_REPOSITORY#*/}.git" "HEAD:refs/heads/${GITHUB_REF_NAME}"
+          MIRROR_RULES: ${{ secrets.MIRROR_RULES }}
