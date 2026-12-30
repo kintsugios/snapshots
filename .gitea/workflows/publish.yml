@@ -1,0 +1,38 @@
+name: Publish
+
+# Builds the package and puts it in KintsugiOS's apt repository "testing". A
+# version that is there already is skipped: a change needs a new entry in
+# debian/changelog.
+#
+# The job reaches the Docker daemon of the build host, which means root there:
+# never add a pull_request trigger.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['README.md', '.gitea/**']
+  workflow_dispatch:
+
+concurrency:
+  group: publish
+
+jobs:
+  publish:
+    if: github.ref_name == 'main'
+    runs-on: iso-builder
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+      - uses: actions/checkout@v4
+        with:
+          repository: kintsugiOS/apt
+          path: apt
+      - name: Build
+        run: apt/build-package.sh source packages
+      - name: Publish
+        run: apt/publish.sh testing packages
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          APT_DEPLOY_KEY: ${{ secrets.APT_DEPLOY_KEY }}
