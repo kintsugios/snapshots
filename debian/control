@@ -8,7 +8,7 @@ Rules-Requires-Root: no
 
 Package: kintsugios-snapshots
 Architecture: all
-Depends: ${misc:Depends}, coreutils, rsync, timeshift, util-linux
+Depends: ${misc:Depends}, rsync, timeshift
 Description: kernels that match Timeshift's Btrfs snapshots
  An encrypted system has /boot on a partition of its own, which the Btrfs
  snapshots of the system do not include. This package puts a copy of /boot into
