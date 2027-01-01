@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+# A running PackageKit knows only the settings apt had when it started: it ends once it has nothing
+# to do, and is started again when needed
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+    busctl call --auto-start=no org.freedesktop.PackageKit /org/freedesktop/PackageKit \
+        org.freedesktop.PackageKit SuggestDaemonQuit >/dev/null 2>&1 || true
+fi
+#DEBHELPER#

@@ -1,0 +1,9 @@
+[Unit]
+Description=Snapshot of the system before an update
+Documentation=https://github.com/kintsugios/snapshots
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/kintsugios-snapshots before-update
+# The update waits for it
+TimeoutStartSec=120

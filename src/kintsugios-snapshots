@@ -1,0 +1,414 @@
+#!/usr/bin/python3
+"""Snapshots of the system before updates, and the way back to one.
+
+  list                 all snapshots, newest first, as JSON
+  before-update        run by a service before packages are changed: makes one, and
+                       deletes the oldest of its kind
+  restore <name>       the system becomes what it was. Takes effect at the next start;
+                       what is there now is kept as a snapshot
+  take-along <system>  for Timeshift's hook: see "carry"
+
+  --device <device>    the Btrfs of a system that is not running, from RescueOS
+
+Timeshift makes the snapshots and shows them too. Going back is done here: the old state is
+prepared beside the system and then exchanged with it in one step, so the computer starts
+after a power cut at any moment.
+"""
+import ctypes
+import fcntl
+import filecmp
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+RUN = "/run/kintsugios-snapshots"
+SNAPSHOTS = "timeshift-btrfs/snapshots"
+STAGE = "@kintsugios-back"              # beside @: the prepared state, after the exchange the replaced system
+UNFINISHED = "var/lib/kintsugios-snapshots/unfinished"      # in there, until the exchange
+KEEP = {"update": 3, "before-restore": 2}
+AGAIN = 600                             # seconds in which a second update belongs to the first
+FREE = 2 * 1024 ** 3                    # with less there is none: the update needs the room
+COMMENTS = {"update": ("Before an update", "Vor einem Update"),
+            "before-restore": ("Before going back", "Vor dem Zurückgehen")}
+UNLOCK = "usr/libexec/kintsugios-encryption/unlock"
+# What belongs to the disk and the people, not to the state of the system
+ENCRYPTION = ("etc/crypttab", "etc/kintsugios-encryption", "var/lib/kintsugios-encryption")
+DISK = ("etc/fstab", "var/lib/kintsugios-boot/name")
+
+
+class Problem(Exception):
+    pass
+
+
+def run(*command, **options):
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", **options)
+    if result.returncode:
+        raise Problem("%s: %s" % (" ".join(command[:3]), result.stdout.strip()[-400:]))
+    return result.stdout.strip()
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape") as file:
+            return file.read()
+    except FileNotFoundError:
+        return ""
+
+
+def write(path, text, mode=None):
+    """In one step, with the owner and rights the file had."""
+    try:
+        old = os.stat(path)
+    except FileNotFoundError:
+        old = None
+    with open(path + ".new", "w", encoding="utf-8", errors="surrogateescape") as file:
+        os.fchmod(file.fileno(), old.st_mode & 0o7777 if old else mode or 0o644)
+        if old:
+            os.fchown(file.fileno(), old.st_uid, old.st_gid)
+        file.write(text)
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(path + ".new", path)
+
+
+def comment(kind, more=""):
+    german = re.search(r"^LANG=\"?de", read("/etc/default/locale"), re.MULTILINE) is not None
+    return COMMENTS[kind][german] + (" (%s)" % more if more else "")
+
+
+def timeshift_info(uuid, release):
+    """What Timeshift writes beside a snapshot. Without "subvolumes" it would take the snapshot for empty: going back
+    to it, it would put the system away and nothing in its place."""
+    name = re.search(r'^PRETTY_NAME="?([^"\n]*)', release, re.MULTILINE)
+    return json.dumps({
+        "created": str(int(time.time())), "sys-uuid": uuid, "sys-distro": name.group(1) if name else "",
+        "app-version": "", "file_count": "0", "tags": "ondemand", "comments": comment("before-restore"),
+        "live": "false", "type": "btrfs", "subvolumes": {"@": ["@", "-1", "0", "0", uuid]}}, indent=2, ensure_ascii=False)
+
+
+def exchange(one, other):
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(-100, os.fsencode(one), -100, os.fsencode(other), 2):
+        raise Problem("the systems could not be exchanged: " + os.strerror(ctypes.get_errno()))
+
+
+# --- what goes along ----------------------------------------------------------
+
+def rows(text):
+    return [line.split(":") for line in text.splitlines() if line.strip()]
+
+
+def merge_accounts(now, old):
+    """The people with their passwords are those of today, the accounts of programs those of the snapshot.
+    Both are dictionaries of the texts of passwd, shadow, group, gshadow, subuid and subgid."""
+    def people(files):
+        return [r[0] for r in rows(files["passwd"]) if len(r) > 3 and 1000 <= int(r[2]) < 60000]
+    today, before = people(now), people(old)
+    everyone = set(today) | set(before)
+    result = {}
+    for name in ("passwd", "shadow", "subuid", "subgid"):
+        # root's password too: who changed it does not expect the old one
+        kept = [r for r in rows(old[name]) if r[0] not in everyone and not (name == "shadow" and r[0] == "root")]
+        ours = [r for r in rows(now[name]) if r[0] in today or (name == "shadow" and r[0] == "root")]
+        result[name] = kept + ours
+    for name in ("group", "gshadow"):
+        members = {r[0]: [m for m in r[3].split(",") if m in today] for r in rows(now[name])}
+        # The groups of the people: of their own, or made for them
+        private = {r[0] for r in rows(now["group"]) if 1000 <= int(r[2]) < 60000}
+        gone = {r[0] for r in rows(old["group"]) if 1000 <= int(r[2]) < 60000}
+        result[name] = []
+        for r in rows(old[name]):
+            if r[0] in private | gone:
+                continue
+            programs = [m for m in r[3].split(",") if m and m not in everyone]
+            # A group that is gone today keeps whom it had
+            r[3] = ",".join(programs + members.get(r[0], [m for m in r[3].split(",") if m in today]))
+            result[name].append(r)
+        result[name] += [r for r in rows(now[name]) if r[0] in private]
+    return {name: "".join(":".join(r) + "\n" for r in lines) for name, lines in result.items()}
+
+
+def same(one, other):
+    """Whether two files or directories have the same content."""
+    if os.path.isdir(one) and os.path.isdir(other):
+        names = sorted(os.listdir(one))
+        return names == sorted(os.listdir(other)) and all(same(one + "/" + n, other + "/" + n) for n in names)
+    if os.path.isfile(one) and os.path.isfile(other):
+        return filecmp.cmp(one, other, shallow=False)
+    return not os.path.exists(one) and not os.path.exists(other)
+
+
+def replace(source, target):
+    if os.path.isdir(target) and not os.path.islink(target):
+        shutil.rmtree(target)
+    elif os.path.lexists(target):
+        os.unlink(target)
+    if os.path.exists(source):
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        run("cp", "-a", source, target)
+
+
+def carry(now, old):
+    """Takes along into an old state of the system what must not go back in time: the passwords, as the disk has
+    those of today, the keys, where everything is on the disk, the known networks and paired devices. Returns whether the
+    initramfs has to be made anew."""
+    now, old = now.rstrip("/") + "/", old.rstrip("/") + "/"
+    names = ("passwd", "shadow", "group", "gshadow", "subuid", "subgid")
+    texts = [{name: read(root + "etc/" + name) for name in names} for root in (now, old)]
+    for name, text in merge_accounts(*texts).items():
+        if text != texts[1][name]:
+            write(old + "etc/" + name, text, 0o640 if "shadow" in name else 0o644)
+    changed = not all(same(now + path, old + path) for path in ENCRYPTION[:2])
+    for path in ENCRYPTION + DISK:
+        replace(now + path, old + path)
+    # Where the swapfile lies, for hibernation
+    for root, other in ((old, now), (now, old)):
+        for path in glob.glob(root + "etc/default/grub.d/*.cfg"):
+            if "resume_offset=" in read(path):
+                replace(now + path[len(root):], old + path[len(root):])
+    for pattern in ("etc/NetworkManager/system-connections/*", "etc/netplan/90-NM-*", "var/lib/bluetooth/*",
+                    "var/lib/AccountsService/users/*", "var/lib/AccountsService/icons/*"):
+        for path in glob.glob(now + pattern):
+            if not same(path, old + path[len(now):]):
+                replace(path, old + path[len(now):])
+    return changed
+
+
+# --- the system and its snapshots ---------------------------------------------
+
+class System:
+    """The Btrfs with the system, opened at its top: @ is the system, the snapshots are beside it."""
+
+    def __init__(self, device=None):
+        self.running = device is None
+        self.device = device or run("findmnt", "-vno", "SOURCE", "/")
+        if run("lsblk", "-dno", "FSTYPE", self.device) != "btrfs":
+            raise Problem("the system is not on Btrfs")
+        self.encrypted = run("lsblk", "-dno", "TYPE", self.device) == "crypt"
+        self.top = RUN + "/top"
+        self.mounted = []
+
+    def __enter__(self):
+        os.makedirs(RUN, mode=0o700, exist_ok=True)
+        self.lock = open(RUN + "/lock", "w", encoding="ascii")
+        fcntl.flock(self.lock, fcntl.LOCK_EX)
+        subprocess.run(["umount", "-R", "-l", self.top], stderr=subprocess.DEVNULL, check=False)
+        self.mount("-t", "btrfs", "-o", "subvolid=5", self.device, self.top)
+        if not os.path.isdir(self.top + "/@/etc"):
+            self.close()
+            raise Problem("the system is not in the subvolume @")
+        return self
+
+    def __exit__(self, *_arguments):
+        self.close()
+
+    def mount(self, *arguments):
+        os.makedirs(arguments[-1], exist_ok=True)
+        run("mount", *arguments)
+        self.mounted.append(arguments[-1])
+
+    def unmount(self, path):
+        run("umount", "-R", path)
+        self.mounted.remove(path)
+
+    def close(self):
+        for path in reversed(self.mounted):
+            subprocess.run(["umount", "-R", path], check=False)
+        self.mounted = []
+        self.lock.close()
+
+    def path(self, name):
+        return "%s/%s/%s" % (self.top, SNAPSHOTS, name)
+
+    def why_not(self, root):
+        """Why the computer would not start with this state, or None."""
+        if not os.path.exists(root + "/usr/sbin/kintsugios-boot"):
+            return "boot"           # from the time of GRUB
+        if not any(os.path.exists(root + "/boot/initrd.img-" + os.path.basename(path)[8:])
+                   and os.path.isdir(root + "/usr/lib/modules/" + os.path.basename(path)[8:])
+                   for path in glob.glob(root + "/boot/vmlinuz-*")):
+            return "kernel"         # or /boot is a partition of its own
+        if self.encrypted and not os.path.exists(root + "/" + UNLOCK):
+            return "encryption"     # from before the disk was encrypted
+        return None
+
+    def snapshots(self):
+        found = []
+        for path in glob.glob(self.path("*/info.json")):
+            folder = os.path.dirname(path)
+            try:
+                info = json.loads(read(path))
+                created = int(info["created"])
+            except (ValueError, KeyError):
+                continue
+            if not os.path.isdir(folder + "/@/etc"):
+                continue
+            text = info.get("comments", "")
+            kind = next((k for k, texts in COMMENTS.items() if text.startswith(texts)), None)
+            if kind is None:
+                kind = "before-restore" if text.startswith("Before restoring") else \
+                    "schedule" if set(info.get("tags", "").split()) - {"ondemand"} else "manual"
+            reason = self.why_not(folder + "/@")
+            found.append({"name": os.path.basename(folder), "created": created, "kind": kind, "comment": text,
+                          "usable": reason is None, "reason": reason})
+        return sorted(found, key=lambda s: (s["created"], s["name"]), reverse=True)
+
+    def finish_last(self):
+        """An attempt that was interrupted: the prepared state goes, a replaced system becomes a snapshot."""
+        stage = self.top + "/" + STAGE
+        if not os.path.isdir(stage):
+            return
+        if os.path.exists(stage + "/" + UNFINISHED) or not os.path.isdir(stage + "/etc"):
+            run("btrfs", "subvolume", "delete", stage)
+        else:
+            self.file_replaced()
+            # Timeshift names its snapshots by the second too, and would use the same directory
+            time.sleep(1.1)
+
+    def file_replaced(self):
+        """The replaced system becomes a snapshot that Timeshift knows too."""
+        name = time.strftime("%Y-%m-%d_%H-%M-%S")
+        while os.path.exists(self.path(name)):
+            time.sleep(1)
+            name = time.strftime("%Y-%m-%d_%H-%M-%S")
+        os.makedirs(self.path(name))
+        write(self.path(name) + "/info.json", timeshift_info(
+            run("blkid", "-s", "UUID", "-o", "value", self.device), read(self.top + "/@/etc/os-release")))
+        os.rename(self.top + "/" + STAGE, self.path(name) + "/@")
+        return name
+
+    def restore(self, name):
+        if not re.fullmatch(r"[0-9A-Za-z_-]+", name) or not os.path.isdir(self.path(name) + "/@/etc"):
+            raise Problem("there is no such snapshot")
+        reason = self.why_not(self.path(name) + "/@")
+        if reason:
+            raise Problem("the computer would not start with this snapshot (%s)" % reason)
+        self.finish_last()
+        system, stage = self.top + "/@", self.top + "/" + STAGE
+        run("btrfs", "subvolume", "snapshot", self.path(name) + "/@", stage)
+        os.makedirs(os.path.dirname(stage + "/" + UNFINISHED), exist_ok=True)
+        write(stage + "/" + UNFINISHED, "")
+        # Below / even if @ is no longer what runs: when someone went back before and has not restarted yet
+        if carry("/" if self.running else system, stage):
+            self.make_initramfs(STAGE)
+        esp = self.mount_esp(system)
+        boot = ["kintsugios-boot", "sync", "--root"]
+        # Its kernel has to be there before the exchange, the entries follow it
+        run(*boot, stage, "--stage", env=self.boot_environment())
+        os.unlink(stage + "/" + UNFINISHED)
+        run("btrfs", "filesystem", "sync", self.top)
+        exchange(system, stage)
+        run("btrfs", "filesystem", "sync", self.top)
+        run(*boot, system, env=self.boot_environment())
+        run("sync", "-f", esp)
+        kept = self.file_replaced()
+        self.prune("before-restore")
+        return kept
+
+    def boot_environment(self):
+        return dict(os.environ, PATH="/usr/sbin:/usr/bin:/sbin:/bin")
+
+    def mount_esp(self, system):
+        """The EFI partition where kintsugios-boot looks for it."""
+        if not os.path.ismount("/boot/efi"):
+            entry = next((f for f in (line.split() for line in read(system + "/etc/fstab").splitlines())
+                          if len(f) > 2 and f[1] == "/boot/efi"), None)
+            if not entry:
+                raise Problem("the EFI partition is not in fstab")
+            self.mount("-t", "vfat", "-o", "umask=0077", run("findfs", entry[0]), "/boot/efi")
+        return "/boot/efi"
+
+    def make_initramfs(self, subvolume):
+        """In the prepared state itself. Without the EFI partition, so nothing of today's start changes yet."""
+        new = RUN + "/new"
+        self.mount("-t", "btrfs", "-o", "subvol=" + subvolume, self.device, new)
+        try:
+            for name in ("dev", "proc", "sys", "run"):
+                run("mount", "--rbind", "/" + name, new + "/" + name)
+                run("mount", "--make-rslave", new + "/" + name)
+            run("chroot", new, "/usr/bin/env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C",
+                "update-initramfs", "-u", "-k", "all")
+        finally:
+            self.unmount(new)
+
+    def prune(self, kind):
+        # Those made here alone: Timeshift's own of this kind are not ours to delete
+        ours = [s for s in self.snapshots() if s["comment"].startswith(COMMENTS[kind])]
+        for old in ours[KEEP[kind]:]:
+            subprocess.run(["timeshift", "--delete", "--snapshot", old["name"], "--scripted"],
+                           stdout=subprocess.DEVNULL, check=False)
+
+
+def before_update():
+    """Never stops the update: without a snapshot it goes on all the same."""
+    mark = RUN + "/updated"
+    if os.path.exists(mark) and 0 <= time.time() - os.path.getmtime(mark) < AGAIN:
+        return
+    try:
+        if json.loads(read("/etc/timeshift/timeshift.json") or "{}").get("btrfs_mode") != "true":
+            return      # switched off, or set up in another way
+    except ValueError:
+        return
+    with System() as system:
+        space = os.statvfs(system.top)
+        if space.f_bavail * space.f_frsize < FREE:
+            raise Problem("no room for a snapshot")
+        system.finish_last()
+        packages = read(RUN + "/packages").split()
+        more = packages[0] + (" + %d" % (len(packages) - 1) if len(packages) > 1 else "") if packages else ""
+        known = {s["name"] for s in system.snapshots()}
+        for attempt in range(6):        # the scheduled one may be running
+            subprocess.run(["timeshift", "--create", "--scripted", "--comments", comment("update", more)],
+                           stdout=subprocess.DEVNULL, check=False)
+            new = [s["name"] for s in system.snapshots() if s["name"] not in known and s["kind"] == "update"]
+            if new:
+                break
+            time.sleep(3)
+        else:
+            raise Problem("Timeshift made no snapshot")
+        write(mark, "")
+        print("Snapshot %s" % new[0])
+        system.prune("update")
+
+
+def main(arguments):
+    os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+    os.umask(0o022)
+    device = None
+    if arguments[:1] == ["--device"] and len(arguments) > 2:
+        device, arguments = arguments[1], arguments[2:]
+    command, *rest = arguments or ["help"]
+    if os.geteuid() != 0:
+        sys.exit("Only for root")
+    if command == "list":
+        with System(device) as system:
+            print(json.dumps(system.snapshots(), ensure_ascii=False))
+    elif command == "before-update":
+        before_update()
+    elif command == "restore" and len(rest) == 1:
+        with System(device) as system:
+            print("The system of before is the snapshot %s now. Restart the computer." % system.restore(rest[0]))
+    elif command == "take-along" and len(rest) == 1:
+        # Timeshift has put the snapshot in place of the running system, whose files are still below /
+        with System() as system:
+            new = system.top + "/@"
+            if os.stat(new).st_ino == os.stat("/").st_ino and os.stat(new).st_dev == os.stat("/").st_dev:
+                raise Problem("the system was not exchanged")
+            if carry("/", new):
+                system.make_initramfs("@")
+    else:
+        print(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (Problem, OSError) as error:
+        sys.exit("kintsugios-snapshots: %s" % error)

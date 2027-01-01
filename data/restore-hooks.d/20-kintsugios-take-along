@@ -1,0 +1,5 @@
+#!/bin/sh
+# Timeshift itself went back to a snapshot of the running system: passwords and keys stay those of today
+system=$(realpath "${TS_SNAPSHOT_PATH:-/none}/../../../@" 2>/dev/null) || exit 0
+[ -d "$system/etc" ] || exit 0
+grep -q "boot=casper" /proc/cmdline || exec /usr/sbin/kintsugios-snapshots take-along "$system"

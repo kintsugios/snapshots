@@ -1,3 +1,9 @@
+src/kintsugios-snapshots usr/sbin/
+data/before-update usr/libexec/kintsugios-snapshots/
+data/80kintsugios-snapshots etc/apt/apt.conf.d/
+data/kintsugios-snapshot-before-update.service usr/lib/systemd/system/
+data/org.kintsugios.snapshots.policy usr/share/polkit-1/actions/
 data/kintsugios-snapshot-boot usr/libexec/
 data/backup-hooks.d/50-kintsugios-boot etc/timeshift/backup-hooks.d/
+data/restore-hooks.d/20-kintsugios-take-along etc/timeshift/restore-hooks.d/
 data/restore-hooks.d/40-kintsugios-boot etc/timeshift/restore-hooks.d/

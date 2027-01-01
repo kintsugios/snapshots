@@ -1,0 +1,3 @@
+// A snapshot of the system before packages are changed, see kintsugios-snapshots
+DPkg::Pre-Install-Pkgs { "/usr/libexec/kintsugios-snapshots/before-update || true"; };
+DPkg::Tools::Options::/usr/libexec/kintsugios-snapshots/before-update::Version "3";

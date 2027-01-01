@@ -1,0 +1,14 @@
+#!/bin/sh
+# Called by apt before it changes packages, also for the System Settings. Gets the packages on its input
+# (version 3 of apt's protocol) and asks a service for a snapshot, if something that is installed
+# changes. A new program alone is no reason for one. Never stops apt.
+[ -d /run/systemd/system ] || exit 0
+changed=$(awk '
+    $0 == "" && !list { list = 1; next }        # the settings of apt end here
+    !list || NF < 9 { next }
+    $2 != "-" && $NF != "**CONFIGURE**" { print $1 }')
+[ -n "$changed" ] || exit 0
+mkdir -p -m 700 /run/kintsugios-snapshots
+printf '%s\n' "$changed" >/run/kintsugios-snapshots/packages
+systemctl start kintsugios-snapshot-before-update.service || echo "No snapshot before this update" >&2
+exit 0

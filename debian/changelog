@@ -1,3 +1,12 @@
+kintsugios-snapshots (0.2.0) resolute; urgency=medium
+
+  * A snapshot before every update, made by Timeshift; the last three stay.
+  * kintsugios-snapshots restore: back to a snapshot in one step, with the
+    passwords, keys and networks of today.
+  * The same when Timeshift itself goes back to one.
+
+ -- Christian Manivong <13945902+chrismanivong@users.noreply.github.com>  Fri, 01 Jan 2027 21:40:00 +0100
+
 kintsugios-snapshots (0.1.0) resolute; urgency=medium
 
   * First version, moved here from the iso-builder repository.
