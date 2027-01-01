@@ -47,7 +47,8 @@ along the same things.
 
 ### When the system no longer starts
 
-Start RescueOS, open the terminal, and name the disk:
+Start RescueOS, or the stick, and choose **Utilities > Go Back to an Earlier State** in the menu bar.
+Without the window, in the terminal:
 
 ```sh
 sudo cryptsetup open /dev/nvme0n1p3 system                 # if it is encrypted
