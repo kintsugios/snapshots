@@ -1,3 +1,9 @@
+kintsugios-snapshots (0.2.1) resolute; urgency=medium
+
+  * A snapshot before a release of KintsugiOS is named after it.
+
+ -- Christian Manivong <13945902+chrismanivong@users.noreply.github.com>  Sat, 02 Jan 2027 15:00:00 +0100
+
 kintsugios-snapshots (0.2.0) resolute; urgency=medium
 
   * A snapshot before every update, made by Timeshift; the last three stay.

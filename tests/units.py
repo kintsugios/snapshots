@@ -28,6 +28,14 @@ NOW = {"passwd": OLD["passwd"].replace("gone:x:1001:1001::/home/gone", "eve:x:10
        "subuid": "ada:100000:65536\neve:231072:65536\n", "subgid": "ada:100000:65536\neve:231072:65536\n"}
 
 
+class Names(unittest.TestCase):
+    def test_an_update_is_named_by_its_release_or_packages(self):
+        self.assertEqual(snapshots.what([]), "")
+        self.assertEqual(snapshots.what(["curl"]), "curl")
+        self.assertEqual(snapshots.what(["curl", "a", "b"]), "curl + 2")
+        self.assertEqual(snapshots.what(["curl", "KintsugiOS=27.1.0", "b"]), "KintsugiOS 27.1.0")
+
+
 class Accounts(unittest.TestCase):
     def setUp(self):
         self.new = snapshots.merge_accounts(NOW, OLD)

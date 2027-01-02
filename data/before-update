@@ -6,7 +6,10 @@
 changed=$(awk '
     $0 == "" && !list { list = 1; next }        # the settings of apt end here
     !list || NF < 9 { next }
-    $2 != "-" && $NF != "**CONFIGURE**" { print $1 }')
+    $2 == "-" || $NF == "**CONFIGURE**" { next }
+    $1 == "kintsugios-release" { release = $0; sub(/^[^<>]*[<>] /, "", release); sub(/ .*/, "", release); next }
+    { print $1 }
+    END { if (release) print "KintsugiOS=" release }')
 [ -n "$changed" ] || exit 0
 mkdir -p -m 700 /run/kintsugios-snapshots
 printf '%s\n' "$changed" >/run/kintsugios-snapshots/packages
